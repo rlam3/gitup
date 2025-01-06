@@ -7,6 +7,8 @@ from dotenv import load_dotenv
 from rich.console import Console
 from rich.panel import Panel
 from rich.markdown import Markdown
+from rich.tree import Tree
+from rich.text import Text
 from github import Github  # type: ignore
 from github.GitCommit import GitCommit  # type: ignore
 from github.MainClass import Github as GithubType  # type: ignore
@@ -83,7 +85,7 @@ def get_merged_changes(
             
             # Only include recently merged PRs by the user
             if pr.merged and pr.merged_at > since and pr.user.login == username:
-                print(f"\r  Found matching PR #{pr.number} (merged by {username} at {pr.merged_at.strftime('%Y-%m-%d %H:%M:%S')})\n")
+                print(f"\r  Found matching PR #{pr.number} (merged by {username} at {pr.merged_at.strftime('%Y-%m-%d %H:%M:%S')})")
                 pr_count += 1
                 print(f"\n📦 Processing PR #{pr.number}: {pr.title}")
                 print(f"  Merged at: {pr.merged_at.strftime('%Y-%m-%d %H:%M:%S')}")
@@ -164,8 +166,8 @@ def get_merged_changes(
     return changes
 
 
-def analyze_merged_changes(changes: List[Dict]) -> str:
-    """Generate a comprehensive analysis of all merged changes."""
+def analyze_technical_changes(changes: List[Dict]) -> str:
+    """Generate a technical analysis of the code changes."""
     if not changes:
         return "No merged changes found in the specified time period."
 
@@ -257,7 +259,64 @@ Keep each bullet point concise (1-2 lines) and focus on the most important aspec
         return "Unable to analyze changes due to an error"
 
 
-def generate_standup_summary(changes: List[Dict]) -> None:
+def generate_standup_update(changes: List[Dict]) -> str:
+    """Generate a standup-focused summary of recent changes."""
+    if not changes:
+        return "No merged changes found in the specified time period."
+
+    print("\n🔍 Generating standup update...")
+    context = []
+    
+    for pr in changes:
+        # Add PR title and description
+        context.append(f"\nPull Request #{pr['number']}: {pr['title']}")
+        if pr["body"]:
+            context.append(pr["body"])
+        
+        # Add commit messages (skip merge commits)
+        for msg in pr["commits"]:
+            if not msg.startswith("- Merge"):
+                context.append(msg)
+
+    prompt = f"""You are generating a daily standup update. Based on the recent code changes, provide a clear summary that would be helpful for a team standup meeting:
+
+{chr(10).join(context)}
+
+Format your response as follows:
+
+📝 What I Completed:
+- Summarize the main accomplishments from the merged PRs
+- Focus on business value and user-facing changes
+
+🏗️ What I'm Working On:
+- Extract current work in progress from PR descriptions and commits
+- Include technical challenges being addressed
+
+⏱️ Time Estimate:
+- Provide a rough estimate for completing the current work
+- Consider complexity shown in the code changes
+
+🚧 Blockers:
+- Identify any blockers or dependencies from PR comments
+- Note any architectural decisions needed
+
+Keep each section brief and focused on what the team needs to know."""
+
+    try:
+        message = CLAUDE.messages.create(
+            model="claude-3-opus-20240229",
+            max_tokens=2000,
+            temperature=0,
+            system="You are a developer preparing a concise standup update for your team.",
+            messages=[{"role": "user", "content": prompt}],
+        )
+        return str(message.content)
+    except Exception as e:
+        print(f"\n❌ Error generating standup update: {e}")
+        return "Unable to generate standup update due to an error"
+
+
+def display_summary(changes: List[Dict]) -> None:
     """Generate and display a standup summary from merged changes."""
     console = Console()
     
@@ -288,41 +347,25 @@ def generate_standup_summary(changes: List[Dict]) -> None:
                 for commit in pr["commits"]:
                     console.print(f"  {commit}")
 
-        # Get and format analysis
-        analysis = analyze_merged_changes(changes)
-        if analysis and analysis != "Unable to analyze changes due to an error":
-            # Extract text from TextBlock if needed
-            if "[TextBlock(text='" in analysis:
-                analysis = analysis.split("[TextBlock(text='")[1].split("', type='text')]")[0]
-            
-            from rich.tree import Tree
-            from rich.text import Text
-
-            # Clean up and parse the analysis text
-            if "[TextBlock(text='" in analysis:
-                analysis = analysis.split("[TextBlock(text='")[1].split("', type='text')]")[0]
-            
-            # Remove intro text and clean up newlines
-            if "Here is a summary" in analysis:
-                analysis = analysis.split("Here is a summary")[1]
-                if "of the key changes and their architectural impact:" in analysis:
-                    analysis = analysis.split("of the key changes and their architectural impact:")[1]
-            
-            # Replace escaped newlines with actual newlines
-            analysis = analysis.replace("\\n", "\n")
-
-            # Create a tree for the analysis
-            console.print("\n[bold]📊 Technical Impact Analysis[/bold]")
+        # Print technical analysis and standup update
+        def display_tree(title: str, content: str, emoji_list: List[str]) -> None:
+            """Helper function to display a tree with sections and bullet points."""
+            console.print(f"\n[bold]{title}[/bold]")
             tree = Tree("")
-
             current_section = None
-            for line in analysis.split("\n"):
+            
+            # Clean up and parse the content
+            if "[TextBlock(text='" in content:
+                content = content.split("[TextBlock(text='")[1].split("', type='text')]")[0]
+            content = content.replace("\\n", "\n")
+            
+            for line in content.split("\n"):
                 line = line.strip()
                 if not line:
                     continue
                 
                 # Handle section headers
-                if any(emoji in line for emoji in ["🎯", "📦", "🏗️", "🔄"]):
+                if any(emoji in line for emoji in emoji_list):
                     current_section = tree.add(f"[bold cyan]{line}[/bold cyan]")
                 # Handle bullet points
                 elif line.startswith("- "):
@@ -330,8 +373,18 @@ def generate_standup_summary(changes: List[Dict]) -> None:
                         current_section.add(f"[white]{line[2:]}[/white]")
                     else:
                         tree.add(f"[white]{line[2:]}[/white]")
-
+            
             console.print(Panel(tree, expand=False))
+
+        # Display technical analysis
+        technical_analysis = analyze_technical_changes(changes)
+        if technical_analysis and technical_analysis != "Unable to analyze changes due to an error":
+            display_tree("📊 Technical Analysis", technical_analysis, ["🎯", "📦", "🏗️", "🔄"])
+
+        # Display standup update
+        standup_update = generate_standup_update(changes)
+        if standup_update and standup_update != "Unable to generate standup update due to an error":
+            display_tree("🎯 Standup Update", standup_update, ["📝", "🏗️", "⏱️", "🚧"])
 
     else:
         # No changes message
@@ -364,11 +417,11 @@ def main() -> None:
             github_token, github_username, github_org, github_repo
         )
 
-        # Generate and display summary
-        generate_standup_summary(changes)
+        # Display both summaries
+        display_summary(changes)
 
     except Exception as e:
-        console.print(f"[red]Error generating standup summary: {e}[/red]")
+        console.print(f"[red]Error generating summary: {e}[/red]")
 
 
 if __name__ == "__main__":
