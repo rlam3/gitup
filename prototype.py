@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional  # noqa: UP035
 from urllib.request import Request, urlopen
 
+import anthropic
 from dotenv import load_dotenv
 from github import Github  # type: ignore
 from github.GitCommit import GitCommit  # type: ignore
@@ -15,6 +16,12 @@ from github.Repository import Repository
 
 # Load environment variables from .env file
 load_dotenv()
+
+# Initialize Anthropic client
+anthropic_key = os.getenv("ANTHROPIC_API_KEY")
+if not anthropic_key:
+    raise ValueError("ANTHROPIC_API_KEY environment variable is required")
+CLAUDE = anthropic.Anthropic(api_key=anthropic_key)
 
 
 # Mock Jira data structure
@@ -30,6 +37,85 @@ GitHubActivity = Dict[str, str | datetime | int | List[str]]
 PRDiff = Dict[str, List[str]]
 
 
+def analyze_changes(diff_text: str, title: str = "", description: str = "") -> str:
+    """
+    Use Claude to analyze code changes and provide insights.
+    """
+    if not diff_text.strip():
+        print(f"\n⚠️  No changes to analyze for: {title}")
+        return "No changes to analyze"
+
+    print(f"\n🔍 Analyzing changes for: {title}")
+    print(
+        f"📝 Description: {description[:200]}..."
+        if description
+        else "No description provided"
+    )
+
+    # Count actual changes (added/removed lines)
+    change_count = len(
+        [l for l in diff_text.split("\n") if l.startswith("+") or l.startswith("-")]
+    )
+    total_lines = len(diff_text.split("\n"))
+    print(f"📊 Changes: {change_count} modified lines in {total_lines} total lines")
+
+    # Print a sample of the actual changes
+    print("\nSample changes:")
+    changes_shown = 0
+    for line in diff_text.split("\n"):
+        if line.startswith("+") or line.startswith("-"):
+            if changes_shown < 5:
+                print(f"  {line[:100]}...")
+                changes_shown += 1
+            else:
+                remaining = (
+                    sum(
+                        1
+                        for l in diff_text.split("\n")
+                        if l.startswith("+") or l.startswith("-")
+                    )
+                    - 5
+                )
+                if remaining > 0:
+                    print(f"  ... and {remaining} more changes")
+                break
+
+    prompt = f"""You are a helpful assistant analyzing code changes. Please provide a concise, technical summary of the following changes:
+
+Title: {title}
+Description: {description}
+
+Changes:
+{diff_text}
+
+Please provide a brief, technical summary that includes:
+1. The main purpose of these changes
+2. Key technical changes (new dependencies, API changes, etc.)
+3. Potential impact on the system
+
+Focus on the most significant changes and keep your response to 2-3 clear, technical sentences."""
+
+    print("\n📤 Sending request to Claude...")
+
+    try:
+        message = CLAUDE.messages.create(
+            model="claude-3-opus-20240229",
+            max_tokens=1000,
+            temperature=0,
+            system="You are a helpful assistant that analyzes code changes and provides concise, technical summaries focused on the most significant changes.",
+            messages=[{"role": "user", "content": prompt}],
+        )
+        analysis = message.content
+        print("\n📥 Received analysis from Claude:")
+        print("=" * 40)
+        print(analysis)
+        print("=" * 40)
+        return analysis
+    except Exception as e:
+        print(f"\n❌ Error generating analysis: {e}")
+        return "Unable to analyze changes due to an error"
+
+
 def get_pr_diff(pr: PullRequest) -> PRDiff:
     """
     Get the diff for a PR and extract key changes using GitHub SDK.
@@ -37,12 +123,15 @@ def get_pr_diff(pr: PullRequest) -> PRDiff:
     """
     added_lines = []
     removed_lines = []
+    patches = []
 
     # Get files changed in PR
     for file in pr.get_files():
         # Skip files that are too large or binary
         if not file.patch:
             continue
+
+        patches.append(f"File: {file.filename}\n{file.patch}")
 
         # Parse the patch to extract changes
         for line in file.patch.split("\n"):
@@ -64,7 +153,11 @@ def get_pr_diff(pr: PullRequest) -> PRDiff:
                 if clean_line and not re.match(r"^[\s{}()]*$", clean_line):
                     removed_lines.append(f"{file.filename}: {clean_line}")
 
-    return {"added": added_lines, "removed": removed_lines}
+    return {
+        "added": added_lines,
+        "removed": removed_lines,
+        "patches": patches,
+    }
 
 
 def get_github_activity(
@@ -111,15 +204,37 @@ def get_github_activity(
                 author=username, since=since
             )
             for commit in commits:  # type: GitCommit
-                activity.append(
-                    {
-                        "type": "commit",
-                        "repo": repo.name,
-                        "message": commit.commit.message,
-                        "sha": commit.sha[:7],
-                        "date": commit.commit.author.date,
-                    }
-                )
+                # Get commit diff
+                try:
+                    # Combine patches from all files
+                    patches = []
+                    for file in commit.files:
+                        if file.patch:
+                            patches.append(f"File: {file.filename}\n{file.patch}")
+                    diff = "\n\n".join(patches)
+
+                    analysis = analyze_changes(diff, title=commit.commit.message)
+                    activity.append(
+                        {
+                            "type": "commit",
+                            "repo": repo.name,
+                            "message": commit.commit.message,
+                            "sha": commit.sha[:7],
+                            "date": commit.commit.author.date,
+                            "analysis": analysis,
+                        }
+                    )
+                except Exception as e:
+                    print(f"Error analyzing commit {commit.sha}: {e}")
+                    activity.append(
+                        {
+                            "type": "commit",
+                            "repo": repo.name,
+                            "message": commit.commit.message,
+                            "sha": commit.sha[:7],
+                            "date": commit.commit.author.date,
+                        }
+                    )
         except Exception as e:
             print(f"Error fetching commits: {e}")
 
@@ -129,9 +244,14 @@ def get_github_activity(
             for pr in pulls:  # type: PullRequest
                 # Only include PRs created by user in last 48 hours
                 if pr.user.login == username and pr.created_at > since:
-                    # Get PR diff
+                    # Get PR diff and analysis
                     try:
                         diff = get_pr_diff(pr)
+                        analysis = analyze_changes(
+                            "\n".join(diff["patches"]),
+                            title=pr.title,
+                            description=pr.body or "",
+                        )
                         activity.append(
                             {
                                 "type": "pr",
@@ -142,11 +262,12 @@ def get_github_activity(
                                 "date": pr.created_at,
                                 "added_lines": diff["added"],
                                 "removed_lines": diff["removed"],
+                                "analysis": analysis,
                             }
                         )
                     except Exception as e:
-                        print(f"Error fetching diff for PR #{pr.number}: {e}")
-                        # Still add PR without diff
+                        print(f"Error analyzing PR #{pr.number}: {e}")
+                        # Still add PR without analysis
                         activity.append(
                             {
                                 "type": "pr",
@@ -194,13 +315,42 @@ def generate_standup_summary(
         for item in github_activity:
             date_str = item["date"].strftime("%Y-%m-%d %H:%M")
             if item["type"] == "commit":
-                summary.append(
-                    f"  • [{date_str}] Committed: {item['message']} ({item['repo']}@{item['sha']})"
+                summary.extend(
+                    [
+                        f"  • [{date_str}] Committed: {item['message']} ({item['repo']}@{item['sha']})",
+                        "    Analysis:",
+                        *[
+                            f"      {line}"
+                            for line in (
+                                item.get("analysis", "No analysis available").split(
+                                    "\n"
+                                )
+                                if isinstance(item.get("analysis"), str)
+                                else ["No analysis available"]
+                            )
+                        ],
+                    ]
                 )
             else:  # PR
                 pr_summary = [
                     f"  • [{date_str}] PR: {item['title']} (#{item['number']} in {item['repo']} - {item['status']})"
                 ]
+
+                # Add analysis if available
+                if "analysis" in item:
+                    pr_summary.extend(
+                        [
+                            "    Analysis:",
+                            *[
+                                f"      {line}"
+                                for line in (
+                                    item["analysis"].split("\n")
+                                    if isinstance(item["analysis"], str)
+                                    else ["No analysis available"]
+                                )
+                            ],
+                        ]
+                    )
 
                 # Add diff summary if available
                 if "added_lines" in item and "removed_lines" in item:
@@ -241,14 +391,6 @@ def generate_standup_summary(
     summary.append("\n📋 Current Tickets:")
     for ticket in jira_tickets:
         summary.append(f"  • {ticket.key}: {ticket.summary} ({ticket.status})")
-
-    # Add estimated completion
-    summary.append("\n⏰ Estimated Completion:")
-    summary.append("  • End of week")  # Mock estimate
-
-    # Add blockers (mock)
-    summary.append("\n🚧 Blockers:")
-    summary.append("  • None currently")
 
     return "\n".join(summary)
 
