@@ -73,7 +73,7 @@ def get_merged_changes(
             if pr.updated_at < since:
                 break
             recent_pulls.append(pr)
-        print(f"  Found {len(recent_pulls)} PRs in time window")
+        print(f"  Found {len(recent_pulls)} PRs between {since.strftime('%Y-%m-%d %H:%M:%S')} and {now.strftime('%Y-%m-%d %H:%M:%S')}")
 
         pr_count = 0
         total_prs = 0
@@ -83,7 +83,7 @@ def get_merged_changes(
             
             # Only include recently merged PRs by the user
             if pr.merged and pr.merged_at > since and pr.user.login == username:
-                print(f"\r  Found matching PR #{pr.number}")
+                print(f"\r  Found matching PR #{pr.number} (merged by {username} at {pr.merged_at.strftime('%Y-%m-%d %H:%M:%S')})\n")
                 pr_count += 1
                 print(f"\n📦 Processing PR #{pr.number}: {pr.title}")
                 print(f"  Merged at: {pr.merged_at.strftime('%Y-%m-%d %H:%M:%S')}")
