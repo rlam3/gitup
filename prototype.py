@@ -1,11 +1,12 @@
 import os
-import re
 from datetime import datetime, timedelta, timezone
-from typing import Dict, List, Optional  # noqa: UP035
-from urllib.request import Request, urlopen
+from typing import Dict, List, Optional
 
 import anthropic
 from dotenv import load_dotenv
+from rich.console import Console
+from rich.panel import Panel
+from rich.markdown import Markdown
 from github import Github  # type: ignore
 from github.GitCommit import GitCommit  # type: ignore
 from github.MainClass import Github as GithubType  # type: ignore
@@ -24,89 +25,229 @@ if not anthropic_key:
 CLAUDE = anthropic.Anthropic(api_key=anthropic_key)
 
 
-# Mock Jira data structure
-class MockJiraTicket:
-    def __init__(self, key: str, summary: str, status: str):
-        self.key = key
-        self.summary = summary
-        self.status = status
-
-
-# Type aliases for GitHub activity
-GitHubActivity = Dict[str, str | datetime | int | List[str]]
-PRDiff = Dict[str, List[str]]
-
-
-def analyze_changes(diff_text: str, title: str = "", description: str = "") -> str:
+def get_merged_changes(
+    token: str, username: str, org_name: str, repo_name: str
+) -> List[Dict]:
     """
-    Use Claude to analyze code changes and provide insights.
+    Fetch merged changes (PRs and their associated commits) by the user.
+    Focus on what was actually integrated into the codebase.
     """
-    if not diff_text.strip():
-        print(f"\n⚠️  No changes to analyze for: {title}")
-        return "No changes to analyze"
+    start_time = datetime.now()
+    g: GithubType = Github(token)
+    changes = []
 
-    print(f"\n🔍 Analyzing changes for: {title}")
-    print(
-        f"📝 Description: {description[:200]}..."
-        if description
-        else "No description provided"
-    )
+    try:
+        print("\n🔄 Fetching GitHub data...")
+        print(f"Started at: {start_time.strftime('%H:%M:%S')}")
 
-    # Count actual changes (added/removed lines)
-    change_count = len(
-        [l for l in diff_text.split("\n") if l.startswith("+") or l.startswith("-")]
-    )
-    total_lines = len(diff_text.split("\n"))
-    print(f"📊 Changes: {change_count} modified lines in {total_lines} total lines")
+        # Get authenticated user
+        auth_user: NamedUser = g.get_user()
+        print(f"✓ Authenticated as: {auth_user.login}")
 
-    # Print a sample of the actual changes
-    print("\nSample changes:")
-    changes_shown = 0
-    for line in diff_text.split("\n"):
-        if line.startswith("+") or line.startswith("-"):
-            if changes_shown < 5:
-                print(f"  {line[:100]}...")
-                changes_shown += 1
-            else:
-                remaining = (
-                    sum(
-                        1
-                        for l in diff_text.split("\n")
-                        if l.startswith("+") or l.startswith("-")
-                    )
-                    - 5
-                )
-                if remaining > 0:
-                    print(f"  ... and {remaining} more changes")
+        # Get repository
+        repo: Repository = g.get_repo(f"{org_name}/{repo_name}")
+        print(f"✓ Connected to repository: {repo.full_name}")
+
+        # Calculate time window
+        now = datetime.now(timezone.utc)
+        current_day = now.weekday()
+        if current_day in [0, 6]:  # Sunday or Monday
+            since = now - timedelta(days=3 if current_day == 0 else 2)
+        else:
+            since = now - timedelta(hours=48)
+
+        # Get merged PRs within time window
+        print("\n🔍 Searching for merged PRs since", since.strftime("%Y-%m-%d %H:%M:%S"))
+        pulls: PaginatedList[PullRequest] = repo.get_pulls(
+            state="closed",  # We want merged PRs
+            sort="updated",  # Sort by most recently updated
+            direction="desc",  # Newest first
+            base="main",     # Only PRs merged to main
+        )
+
+        # Get first page of results
+        print("  Fetching first page of PRs...")
+        recent_pulls = []
+        for pr in pulls:
+            # Stop if we hit a PR older than our window
+            if pr.updated_at < since:
                 break
+            recent_pulls.append(pr)
+        print(f"  Found {len(recent_pulls)} PRs in time window")
 
-    prompt = f"""You are a helpful assistant analyzing code changes. Please provide a concise, technical summary of the following changes:
+        pr_count = 0
+        total_prs = 0
+        for pr in recent_pulls:
+            total_prs += 1
+            print(f"\r  Checking PR #{pr.number}...", end="", flush=True)
+            
+            # Only include recently merged PRs by the user
+            if pr.merged and pr.merged_at > since and pr.user.login == username:
+                print(f"\r  Found matching PR #{pr.number}")
+                pr_count += 1
+                print(f"\n📦 Processing PR #{pr.number}: {pr.title}")
+                print(f"  Merged at: {pr.merged_at.strftime('%Y-%m-%d %H:%M:%S')}")
 
-Title: {title}
-Description: {description}
+                # Get commit messages
+                print("  ⚡ Fetching commits...")
+                commit_messages = []
+                commit_count = 0
+                for commit in pr.get_commits():
+                    commit_count += 1
+                    commit_messages.append(f"- {commit.commit.message}")
+                print(f"  ✓ Found {commit_count} commits")
 
-Changes:
-{diff_text}
+                # Get PR diff using compare API
+                print("  ⚡ Fetching PR diff...")
+                try:
+                    # Get base and head SHAs
+                    base = pr.base.sha
+                    head = pr.head.sha
+                    
+                    # Use compare API to get complete diff
+                    comparison = repo.compare(base, head)
+                    print(f"  ✓ Comparing {base[:7]}...{head[:7]}")
+                    
+                    # Get the complete diff from all changed files
+                    patches = []
+                    for file in comparison.files:
+                        if file.patch:
+                            patches.append(f"File: {file.filename}\n{file.patch}")
+                    print(f"  ✓ Got unified diff ({len(patches)} files changed)")
+                except Exception as e:
+                    print(f"  ❌ Error getting diff: {e}")
+                    patches = []
 
-Please provide a brief, technical summary that includes:
-1. The main purpose of these changes
-2. Key technical changes (new dependencies, API changes, etc.)
-3. Potential impact on the system
+                # Log data sizes before combining
+                print("\n  📊 Data summary:")
+                print(f"    Title: {len(pr.title)} chars")
+                print(f"    Body: {len(pr.body or '')} chars")
+                print(f"    Commits: {len(commit_messages)} messages")
+                patch_size = sum(len(p) for p in patches)
+                print(f"    Patches: {patch_size:,} chars")
 
-Focus on the most significant changes and keep your response to 2-3 clear, technical sentences."""
+                try:
+                    # Combine all context
+                    print("  ⚡ Combining data...")
+                    changes.append(
+                        {
+                            "type": "merged_pr",
+                            "title": pr.title,
+                            "number": pr.number,
+                            "body": pr.body or "",
+                            "merged_at": pr.merged_at,
+                            "commits": commit_messages,
+                            "diffs": patches,
+                        }
+                    )
+                    print("  ✓ Data combined successfully")
+                except Exception as e:
+                    print(f"  ❌ Error combining data: {e}")
+
+    except Exception as e:
+        print(f"\n❌ Error accessing repository: {e}")
+        return []
+
+    print("\n⚡ Sorting changes by merge date...")
+    try:
+        changes.sort(key=lambda x: x["merged_at"], reverse=True)
+        print("✓ Sort complete")
+    except Exception as e:
+        print(f"❌ Error during sort: {e}")
+    
+    end_time = datetime.now()
+    duration = end_time - start_time
+    print(f"\n✅ GitHub data fetch complete")
+    print(f"Duration: {duration.total_seconds():.1f} seconds")
+    print(f"Found {len(changes)} merged PRs with {sum(len(pr['diffs']) for pr in changes):,} total diff lines")
+    
+    return changes
+
+
+def analyze_merged_changes(changes: List[Dict]) -> str:
+    """Generate a comprehensive analysis of all merged changes."""
+    if not changes:
+        return "No merged changes found in the specified time period."
+
+    start_time = datetime.now()
+    print("\n🔍 Starting analysis...")
+    print(f"Started at: {start_time.strftime('%H:%M:%S')}")
+
+    # Build context for Claude
+    print("\n⚡ Building context for analysis...")
+    context = []
+    
+    for pr in changes:
+        print(f"\nProcessing PR #{pr['number']}: {pr['title']}")
+        
+        # Add PR title and description
+        context.append(f"\nPull Request #{pr['number']}: {pr['title']}")
+        if pr["body"]:
+            print("  ✓ Adding PR description")
+            context.append(pr["body"])
+        
+        # Add key commit messages (skip merge commits)
+        print("  ⚡ Processing commit messages...")
+        commit_count = 0
+        for msg in pr["commits"]:
+            if not msg.startswith("- Merge"):  # Skip merge commits
+                context.append(msg)
+                commit_count += 1
+        print(f"  ✓ Added {commit_count} commit messages")
+        
+        # Add important file changes
+        print("  ⚡ Processing file changes...")
+        file_count = 0
+        for diff in pr["diffs"]:
+            if not diff.startswith("File: .gitignore") and not diff.startswith("File: package-lock.json"):
+                context.append(diff)
+                file_count += 1
+        print(f"  ✓ Added {file_count} file diffs")
+
+    total_size = sum(len(line) for line in context)
+    print(f"\n📊 Context size: {total_size:,} characters")
+    if total_size > 100000:
+        print("⚠️  Large context detected - analysis may take longer")
+
+    prompt = f"""You are a technical lead reviewing a series of merged changes. Please analyze these changes and provide a concise, structured summary:
+
+{chr(10).join(context)}
+
+Format your response as follows:
+
+🎯 Main Goal:
+- One sentence describing the primary objective
+
+📦 Key Changes:
+- Bullet point 1
+- Bullet point 2
+- Bullet point 3
+
+🏗️ Architecture Impact:
+- Bullet point 1
+- Bullet point 2
+
+🔄 Follow-up Tasks:
+- Bullet point 1
+- Bullet point 2
+
+Keep each bullet point concise (1-2 lines) and focus on the most important aspects."""
 
     print("\n📤 Sending request to Claude...")
-
+    print(f"Request size: {len(prompt):,} characters")
     try:
         message = CLAUDE.messages.create(
             model="claude-3-opus-20240229",
-            max_tokens=1000,
+            max_tokens=2000,
             temperature=0,
-            system="You are a helpful assistant that analyzes code changes and provides concise, technical summaries focused on the most significant changes.",
+            system="You are a technical lead providing comprehensive analysis of code changes and their architectural impact.",
             messages=[{"role": "user", "content": prompt}],
         )
-        analysis = message.content
-        print("\n📥 Received analysis from Claude:")
+        analysis = str(message.content)
+        end_time = datetime.now()
+        duration = end_time - start_time
+        print("\n📥 Received analysis from Claude")
+        print(f"Analysis duration: {duration.total_seconds():.1f} seconds")
         print("=" * 40)
         print(analysis)
         print("=" * 40)
@@ -116,286 +257,95 @@ Focus on the most significant changes and keep your response to 2-3 clear, techn
         return "Unable to analyze changes due to an error"
 
 
-def get_pr_diff(pr: PullRequest) -> PRDiff:
-    """
-    Get the diff for a PR and extract key changes using GitHub SDK.
-    Returns a dict with 'added' and 'removed' lines.
-    """
-    added_lines = []
-    removed_lines = []
-    patches = []
+def generate_standup_summary(changes: List[Dict]) -> None:
+    """Generate and display a standup summary from merged changes."""
+    console = Console()
+    
+    # Print header
+    console.print("\n[bold cyan]🌟 Daily Standup Summary[/bold cyan]\n")
 
-    # Get files changed in PR
-    for file in pr.get_files():
-        # Skip files that are too large or binary
-        if not file.patch:
-            continue
-
-        patches.append(f"File: {file.filename}\n{file.patch}")
-
-        # Parse the patch to extract changes
-        for line in file.patch.split("\n"):
-            # Skip diff headers and context lines
-            if not line.startswith("+") and not line.startswith("-"):
-                continue
-            # Skip diff markers
-            if line.startswith("+++") or line.startswith("---"):
-                continue
-
-            if line.startswith("+"):
-                # Clean up the line and skip empty ones
-                clean_line = line[1:].strip()
-                if clean_line and not re.match(r"^[\s{}()]*$", clean_line):
-                    added_lines.append(f"{file.filename}: {clean_line}")
-            elif line.startswith("-"):
-                # Clean up the line and skip empty ones
-                clean_line = line[1:].strip()
-                if clean_line and not re.match(r"^[\s{}()]*$", clean_line):
-                    removed_lines.append(f"{file.filename}: {clean_line}")
-
-    return {
-        "added": added_lines,
-        "removed": removed_lines,
-        "patches": patches,
-    }
-
-
-def get_github_activity(
-    token: str, username: str, org_name: str, repo_name: str
-) -> List[GitHubActivity]:
-    """
-    Fetch GitHub activity (commits and PRs) from the last 48 hours for a specific repository.
-    Only includes commits authored by the user and PRs created by the user.
-    """
-    g: GithubType = Github(token)
-
-    # Calculate time window based on current day
-    now = datetime.now(timezone.utc)
-    current_day = now.weekday()  # Monday is 0, Sunday is 6
-
-    # If it's Sunday (6) or Monday (0), look back to Friday
-    if current_day == 6:  # Sunday
-        since = now - timedelta(days=2)  # Look back to Friday
-    elif current_day == 0:  # Monday
-        since = now - timedelta(days=3)  # Look back to Friday
-    else:
-        since = now - timedelta(hours=48)  # Standard 48-hour window
-
-    activity: List[GitHubActivity] = []
-
-    try:
-        # Get authenticated user
-        auth_user: NamedUser = g.get_user()
-        print(f"Authenticated as: {auth_user.login}")
-
-        # List accessible repositories from stride-nyc
-        print("\nAccessible stride-nyc repositories:")
-        for repo in g.get_user().get_repos():  # type: Repository
-            if repo.full_name.startswith("stride-nyc/"):
-                print(f"- {repo.full_name}")
-
-        # Try to get repository directly
-        repo: Repository = g.get_repo(f"{org_name}/{repo_name}")
-        print(f"\nSuccessfully accessed repository: {repo.full_name}")
-
-        # Get commits authored by user in last 48 hours
-        try:
-            commits: PaginatedList[GitCommit] = repo.get_commits(
-                author=username, since=since
-            )
-            for commit in commits:  # type: GitCommit
-                # Get commit diff
-                try:
-                    # Combine patches from all files
-                    patches = []
-                    for file in commit.files:
-                        if file.patch:
-                            patches.append(f"File: {file.filename}\n{file.patch}")
-                    diff = "\n\n".join(patches)
-
-                    analysis = analyze_changes(diff, title=commit.commit.message)
-                    activity.append(
-                        {
-                            "type": "commit",
-                            "repo": repo.name,
-                            "message": commit.commit.message,
-                            "sha": commit.sha[:7],
-                            "date": commit.commit.author.date,
-                            "analysis": analysis,
-                        }
-                    )
-                except Exception as e:
-                    print(f"Error analyzing commit {commit.sha}: {e}")
-                    activity.append(
-                        {
-                            "type": "commit",
-                            "repo": repo.name,
-                            "message": commit.commit.message,
-                            "sha": commit.sha[:7],
-                            "date": commit.commit.author.date,
-                        }
-                    )
-        except Exception as e:
-            print(f"Error fetching commits: {e}")
-
-        # Get PRs created by user in last 48 hours
-        try:
-            pulls: PaginatedList[PullRequest] = repo.get_pulls(state="all")
-            for pr in pulls:  # type: PullRequest
-                # Only include PRs created by user in last 48 hours
-                if pr.user.login == username and pr.created_at > since:
-                    # Get PR diff and analysis
-                    try:
-                        diff = get_pr_diff(pr)
-                        analysis = analyze_changes(
-                            "\n".join(diff["patches"]),
-                            title=pr.title,
-                            description=pr.body or "",
-                        )
-                        activity.append(
-                            {
-                                "type": "pr",
-                                "repo": repo.name,
-                                "title": pr.title,
-                                "number": pr.number,
-                                "status": pr.state,  # 'open' or 'closed'
-                                "date": pr.created_at,
-                                "added_lines": diff["added"],
-                                "removed_lines": diff["removed"],
-                                "analysis": analysis,
-                            }
-                        )
-                    except Exception as e:
-                        print(f"Error analyzing PR #{pr.number}: {e}")
-                        # Still add PR without analysis
-                        activity.append(
-                            {
-                                "type": "pr",
-                                "repo": repo.name,
-                                "title": pr.title,
-                                "number": pr.number,
-                                "status": pr.state,
-                                "date": pr.created_at,
-                            }
-                        )
-        except Exception as e:
-            print(f"Error fetching PRs: {e}")
-
-    except Exception as e:
-        print(f"Error accessing repository: {e}")
-
-    # Sort activity by date, most recent first
-    activity.sort(key=lambda x: x["date"], reverse=True)
-    return activity
-
-
-def get_mock_jira_tickets() -> List[MockJiraTicket]:
-    """Mock function to simulate Jira ticket data."""
-    return [
-        MockJiraTicket("PROJ-123", "Implement OAuth flow", "In Progress"),
-        MockJiraTicket("PROJ-124", "Add WebSocket support", "To Do"),
-    ]
-
-
-def generate_standup_summary(
-    github_activity: List[GitHubActivity], jira_tickets: List[MockJiraTicket]
-) -> str:
-    """Generate a standup summary from GitHub and Jira data."""
-    summary: List[str] = []
-
-    # Add GitHub activity
-    if github_activity:
+    if changes:
         # Determine time window message
         now = datetime.now(timezone.utc)
         current_day = now.weekday()
         if current_day in [0, 6]:  # Sunday or Monday
-            summary.append("🔨 Recent Activity (Since Friday):")
+            console.print("[bold]🔨 Recent Activity (Since Friday):[/bold]\n")
         else:
-            summary.append("🔨 Recent Activity (Last 48 Hours):")
-        for item in github_activity:
-            date_str = item["date"].strftime("%Y-%m-%d %H:%M")
-            if item["type"] == "commit":
-                summary.extend(
-                    [
-                        f"  • [{date_str}] Committed: {item['message']} ({item['repo']}@{item['sha']})",
-                        "    Analysis:",
-                        *[
-                            f"      {line}"
-                            for line in (
-                                item.get("analysis", "No analysis available").split(
-                                    "\n"
-                                )
-                                if isinstance(item.get("analysis"), str)
-                                else ["No analysis available"]
-                            )
-                        ],
-                    ]
-                )
-            else:  # PR
-                pr_summary = [
-                    f"  • [{date_str}] PR: {item['title']} (#{item['number']} in {item['repo']} - {item['status']})"
-                ]
+            console.print("[bold]🔨 Recent Activity (Last 48 Hours):[/bold]\n")
 
-                # Add analysis if available
-                if "analysis" in item:
-                    pr_summary.extend(
-                        [
-                            "    Analysis:",
-                            *[
-                                f"      {line}"
-                                for line in (
-                                    item["analysis"].split("\n")
-                                    if isinstance(item["analysis"], str)
-                                    else ["No analysis available"]
-                                )
-                            ],
-                        ]
-                    )
+        # Print PRs and commits
+        for pr in changes:
+            # PR header
+            console.print(Panel(
+                f"[bold cyan]PR #{pr['number']}:[/bold cyan] {pr['title']}\n"
+                f"[dim]Merged at: {pr['merged_at'].strftime('%Y-%m-%d %H:%M')}[/dim]",
+                expand=False
+            ))
+            
+            # Commits
+            if pr["commits"]:
+                console.print("\n[bold]Commits:[/bold]")
+                for commit in pr["commits"]:
+                    console.print(f"  {commit}")
 
-                # Add diff summary if available
-                if "added_lines" in item and "removed_lines" in item:
-                    added = item["added_lines"]
-                    removed = item["removed_lines"]
-                    if added or removed:
-                        pr_summary.append("    Changes:")
-                        if added:
-                            pr_summary.append(f"      Added ({len(added)} lines):")
-                            # Show up to 5 added lines
-                            for line in added[:5]:
-                                pr_summary.append(f"      + {line}")
-                            if len(added) > 5:
-                                pr_summary.append(
-                                    f"      + ... and {len(added) - 5} more"
-                                )
-                        if removed:
-                            pr_summary.append(f"      Removed ({len(removed)} lines):")
-                            # Show up to 5 removed lines
-                            for line in removed[:5]:
-                                pr_summary.append(f"      - {line}")
-                            if len(removed) > 5:
-                                pr_summary.append(
-                                    f"      - ... and {len(removed) - 5} more"
-                                )
+        # Get and format analysis
+        analysis = analyze_merged_changes(changes)
+        if analysis and analysis != "Unable to analyze changes due to an error":
+            # Extract text from TextBlock if needed
+            if "[TextBlock(text='" in analysis:
+                analysis = analysis.split("[TextBlock(text='")[1].split("', type='text')]")[0]
+            
+            from rich.tree import Tree
+            from rich.text import Text
 
-                summary.extend(pr_summary)
+            # Clean up and parse the analysis text
+            if "[TextBlock(text='" in analysis:
+                analysis = analysis.split("[TextBlock(text='")[1].split("', type='text')]")[0]
+            
+            # Remove intro text and clean up newlines
+            if "Here is a summary" in analysis:
+                analysis = analysis.split("Here is a summary")[1]
+                if "of the key changes and their architectural impact:" in analysis:
+                    analysis = analysis.split("of the key changes and their architectural impact:")[1]
+            
+            # Replace escaped newlines with actual newlines
+            analysis = analysis.replace("\\n", "\n")
+
+            # Create a tree for the analysis
+            console.print("\n[bold]📊 Technical Impact Analysis[/bold]")
+            tree = Tree("")
+
+            current_section = None
+            for line in analysis.split("\n"):
+                line = line.strip()
+                if not line:
+                    continue
+                
+                # Handle section headers
+                if any(emoji in line for emoji in ["🎯", "📦", "🏗️", "🔄"]):
+                    current_section = tree.add(f"[bold cyan]{line}[/bold cyan]")
+                # Handle bullet points
+                elif line.startswith("- "):
+                    if current_section:
+                        current_section.add(f"[white]{line[2:]}[/white]")
+                    else:
+                        tree.add(f"[white]{line[2:]}[/white]")
+
+            console.print(Panel(tree, expand=False))
+
     else:
-        # Determine time window message for no activity
+        # No changes message
         now = datetime.now(timezone.utc)
         current_day = now.weekday()
         if current_day in [0, 6]:  # Sunday or Monday
-            summary.append("No GitHub activity since Friday")
+            console.print("[yellow]No merged changes since Friday[/yellow]")
         else:
-            summary.append("No GitHub activity in the last 48 hours")
-
-    # Add Jira tickets
-    summary.append("\n📋 Current Tickets:")
-    for ticket in jira_tickets:
-        summary.append(f"  • {ticket.key}: {ticket.summary} ({ticket.status})")
-
-    return "\n".join(summary)
+            console.print("[yellow]No merged changes in the last 48 hours[/yellow]")
 
 
 def main() -> None:
+    console = Console()
+    
     # Get GitHub configuration from environment variables
     github_token: Optional[str] = os.getenv("GITHUB_TOKEN")
     github_username: Optional[str] = os.getenv("GITHUB_USERNAME")
@@ -403,29 +353,22 @@ def main() -> None:
     github_repo: str = "conductor"  # Repository name
 
     if not github_token or not github_username:
-        print(
-            "Error: Please set GITHUB_TOKEN and GITHUB_USERNAME environment variables"
+        console.print(
+            "[red]Error: Please set GITHUB_TOKEN and GITHUB_USERNAME environment variables[/red]"
         )
         return
 
     try:
-        # Fetch GitHub activity for specific repository
-        activity = get_github_activity(
+        # Fetch merged changes
+        changes = get_merged_changes(
             github_token, github_username, github_org, github_repo
         )
 
-        # Get mock Jira tickets
-        tickets = get_mock_jira_tickets()
-
-        # Generate summary
-        summary = generate_standup_summary(activity, tickets)
-
-        print("\n=== 🌟 Daily Standup Summary ===\n")
-        print(summary)
-        print("\n===============================")
+        # Generate and display summary
+        generate_standup_summary(changes)
 
     except Exception as e:
-        print(f"Error generating standup summary: {e}")
+        console.print(f"[red]Error generating standup summary: {e}[/red]")
 
 
 if __name__ == "__main__":
