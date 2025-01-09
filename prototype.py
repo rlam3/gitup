@@ -428,7 +428,7 @@ Keep each bullet point concise (1-2 lines) and focus on the most important aspec
     try:
         log_anthropic_message(system, prompt)
         message = CLAUDE.messages.create(
-            model="claude-3-opus-20240229",
+            model="claude-3-5-sonnet-20241022",
             max_tokens=2000,
             temperature=0,
             system=system,
@@ -510,7 +510,7 @@ Keep each section brief and focused on what the team needs to know."""
     try:
         log_anthropic_message(system, prompt)
         message = CLAUDE.messages.create(
-            model="claude-3-opus-20240229",
+            model="claude-3-5-sonnet-20241022",
             max_tokens=2000,
             temperature=0,
             system=system,
