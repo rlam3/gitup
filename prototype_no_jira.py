@@ -2,7 +2,7 @@ from typing import Dict, List, Optional, Set
 from github import Github
 from git import Repo
 from rich.console import Console
-import anthropic
+import deepseek
 import os
 from dotenv import load_dotenv
 
@@ -10,14 +10,14 @@ load_dotenv()
 console = Console()
 
 def log_anthropic_message(system: str, content: str) -> None:
-    """Log a message to Anthropic's API."""
-    client = anthropic.Client(os.getenv("ANTHROPIC_API_KEY"))
-    response = client.completion(
+    """Log a message using Deepseek R1 model."""
+    client = deepseek.Client(os.getenv("DEEPSEEK_API_KEY"))
+    response = client.generate(
         prompt=f"{system}\n\n{content}",
-        model="claude-2",
-        max_tokens_to_sample=1000,
+        model="deepseek-r1",
+        max_tokens=1000,
     )
-    console.print(f"[bold green]Anthropic Response:[/bold green] {response['completion']}")
+    console.print(f"[bold green]Deepseek Response:[/bold green] {response['text']}")
 
 def get_merged_changes(
     token: str, username: str, org_name: str, repo_name: str
