@@ -12,12 +12,15 @@ console = Console()
 def log_anthropic_message(system: str, content: str) -> None:
     """Log a message using Deepseek R1 model."""
     client = deepseek.Client(os.getenv("DEEPSEEK_API_KEY"))
-    response = client.generate(
-        prompt=f"{system}\n\n{content}",
+    response = client.chat.completions.create(
         model="deepseek-r1",
+        messages=[
+            {"role": "system", "content": system},
+            {"role": "user", "content": content}
+        ],
         max_tokens=1000,
     )
-    console.print(f"[bold green]Deepseek Response:[/bold green] {response['text']}")
+    console.print(f"[bold green]Deepseek Response:[/bold green] {response.choices[0].message.content}")
 
 def get_merged_changes(
     token: str, username: str, org_name: str, repo_name: str
