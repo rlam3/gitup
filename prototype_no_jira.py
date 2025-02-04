@@ -102,8 +102,21 @@ def main() -> None:
     org_name = os.getenv("GITHUB_ORG")
     repo_name = os.getenv("GITHUB_REPO")
 
-    if not all([token, username, org_name, repo_name]):
-        console.print("[bold red]Missing required environment variables[/bold red]")
+    required_vars = {
+        "GITHUB_TOKEN": token,
+        "GITHUB_USERNAME": username,
+        "GITHUB_ORG": org_name,
+        "GITHUB_REPO": repo_name,
+        "GITUP_OPENROUTER_API_KEY": os.getenv("GITUP_OPENROUTER_API_KEY")
+    }
+    
+    missing_vars = [name for name, value in required_vars.items() if not value]
+    
+    if missing_vars:
+        console.print("[bold red]Missing required environment variables:[/bold red]")
+        for var in missing_vars:
+            console.print(f"  - {var}")
+        console.print("\nPlease set these variables in your .env file or environment.")
         return
 
     changes = get_merged_changes(token, username, org_name, repo_name)
