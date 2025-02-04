@@ -2,7 +2,7 @@ from typing import Dict, List, Optional, Set
 from github import Github
 from git import Repo
 from rich.console import Console
-import deepseek
+from openai import OpenAI
 import os
 from dotenv import load_dotenv
 
@@ -10,10 +10,18 @@ load_dotenv()
 console = Console()
 
 def log_anthropic_message(system: str, content: str) -> None:
-    """Log a message using Deepseek R1 model."""
-    client = deepseek.Client(os.getenv("DEEPSEEK_API_KEY"))
+    """Log a message using Deepseek R1 model via OpenRouter."""
+    client = OpenAI(
+        base_url="https://openrouter.ai/api/v1",
+        api_key=os.getenv("OPENROUTER_API_KEY"),
+    )
+    
     response = client.chat.completions.create(
-        model="deepseek-r1",
+        extra_headers={
+            "HTTP-Referer": "https://github.com/yourusername/yourrepo",  # Update with your repo URL
+            "X-Title": "GitUp",  # Your project name
+        },
+        model="deepseek-chat",  # Deepseek model name on OpenRouter
         messages=[
             {"role": "system", "content": system},
             {"role": "user", "content": content}
